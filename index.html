@@ -1,0 +1,677 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&display=swap" rel="stylesheet">
+<title>Foggy Mirror</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { background: #000; font-family: 'Courier New', monospace; height: 100dvh; overflow: hidden; }
+
+  #app { position: relative; width: 100vw; height: 100dvh; overflow: hidden; }
+
+  video { display: none; }
+
+  /* Layer 1: camera feed */
+  #canvas-video {
+    position: absolute; inset: 0; width: 100%; height: 100%; z-index: 1;
+  }
+
+  /* Layer 2: the fog */
+  #fog-layer {
+    position: absolute; inset: 0; z-index: 2;
+    background: rgba(255, 255, 255, 0.50);
+    /* Frost:43 → ~43px blur, Refraction:100, Dispersion:68 → saturate+hue shift */
+    backdrop-filter: blur(43px) saturate(168%) hue-rotate(2deg);
+    -webkit-backdrop-filter: blur(43px) saturate(168%) hue-rotate(2deg);
+    /* Light -45° 80% → top-left highlight */
+    box-shadow: inset 2px 2px 60px rgba(255,255,255,0.22),
+                inset -1px -1px 30px rgba(200,215,235,0.10);
+  }
+
+  /* SVG that holds the clip mask */
+  #fog-svg {
+    position: absolute; inset: 0; width: 100%; height: 100%; z-index: 0;
+    pointer-events: none; overflow: visible;
+  }
+
+  /* ── Instructions card — bottom left ── */
+  #instructions {
+    position: absolute; bottom: 24px; left: 24px; z-index: 15;
+    background: rgba(255,255,255,0.18);
+    backdrop-filter: blur(20px) saturate(140%);
+    -webkit-backdrop-filter: blur(20px) saturate(140%);
+    border: 1px solid rgba(255,255,255,0.55);
+    border-radius: 16px;
+    padding: 18px 22px;
+    display: none;
+    flex-direction: column;
+    gap: 13px;
+    /* Two drop shadows from Figma */
+    box-shadow: -1px 6px 4px rgba(0,0,0,0.02),
+                 3px 3px 4px rgba(0,0,0,0.02);
+    min-width: 220px;
+  }
+  #instructions h3 {
+    font-family: 'Geist', sans-serif;
+    font-size: 13px; font-weight: 600;
+    color: rgba(255,255,255,0.92); letter-spacing: 0.01em;
+    text-align: center; margin-bottom: 2px;
+  }
+  .inst-row {
+    display: flex; align-items: center; gap: 12px;
+    font-family: 'Geist', sans-serif;
+    font-size: 13px; color: rgba(255,255,255,0.85); font-weight: 400;
+  }
+  .inst-row svg { flex-shrink: 0; }
+
+  /* ── HUD ── */
+  #hud-status  { position:absolute; top:16px; right:18px; font-size:10px; letter-spacing:.15em; color:rgba(200,215,240,.3); display:none; z-index:15; }
+  #hud-gesture { position:absolute; top:16px; left:18px;  font-size:10px; letter-spacing:.12em; color:rgba(200,215,240,.3); display:none; z-index:15; }
+
+  #loading-screen {
+    position:absolute; inset:0; z-index:25; display:none;
+    flex-direction:column; align-items:center; justify-content:center;
+    gap:1.4rem; background:#fff;
+    font-family: 'Geist', sans-serif;
+  }
+  #loading-clouds {
+    position: absolute; inset: 0;
+    font-family: 'Courier New', monospace;
+    font-size: 11px; line-height: 1.5;
+    white-space: pre;
+    pointer-events: none;
+    overflow: hidden;
+  }
+  .cloud {
+    position: absolute;
+    color: #000;
+    animation: cloud-drift linear infinite;
+  }
+  @keyframes cloud-drift {
+    0%   { transform: translateX(0px); }
+    100% { transform: translateX(-40px); }
+  }
+  #loading-headline {
+    position: relative; z-index: 2;
+    font-size: 14px; font-weight: 400;
+    color: rgba(0,0,0,0.45);
+    letter-spacing: -0.01em;
+  }
+  #loading-dots span {
+    animation: blink 1.4s ease-in-out infinite;
+    color: rgba(0,0,0,0.45);
+  }
+  #loading-dots span:nth-child(2) { animation-delay: 0.2s; }
+  #loading-dots span:nth-child(3) { animation-delay: 0.4s; }
+  @keyframes blink { 0%,80%,100%{opacity:0} 40%{opacity:1} }
+  @keyframes pulse { 0%,100%{opacity:.35} 50%{opacity:1} }
+
+  #error-screen {
+    position:absolute; inset:0; z-index:25; display:none;
+    flex-direction:column; align-items:center; justify-content:center; gap:1rem;
+    background:#0c0c10; padding:2rem; text-align:center;
+  }
+  #error-title { font-size:13px; letter-spacing:.2em; color:rgba(255,110,110,.75); }
+  #error-msg   { font-size:11px; letter-spacing:.08em; color:rgba(170,175,195,.45); line-height:2; max-width:300px; }
+  #retry-btn {
+    margin-top:1rem; background:transparent; border:1px solid rgba(255,110,110,.25);
+    color:rgba(255,150,150,.75); padding:9px 26px; border-radius:999px;
+    font-family:'Courier New',monospace; font-size:11px; letter-spacing:.15em; cursor:pointer;
+  }
+</style>
+</head>
+<body>
+<div id="app">
+  <video id="video" autoplay playsinline muted></video>
+  <canvas id="canvas-video"></canvas>
+
+  <!-- SVG that defines the clip shape for the fog layer.
+       The fog fills the full rect MINUS the revealed paths. -->
+  <svg id="fog-svg" xmlns="http://www.w3.org/2000/svg">
+    <defs>
+      <clipPath id="fog-clip" clipPathUnits="userSpaceOnUse">
+        <!-- This rect covers everything = fog visible everywhere.
+             Revealed areas are subtracted via clip-rule evenodd with the mask canvas. -->
+        <rect id="fog-full-rect" x="0" y="0" width="9999" height="9999"/>
+      </clipPath>
+    </defs>
+  </svg>
+
+  <!-- The actual frosted glass layer, clipped by the SVG above -->
+  <div id="fog-layer"></div>
+
+  <!-- Offscreen canvas we use to track the reveal mask, then pipe into the SVG clip -->
+  <canvas id="canvas-mask" style="display:none;"></canvas>
+
+  <!-- AR hand skeleton drawn on top of everything -->
+  <canvas id="canvas-skeleton" style="position:absolute;inset:0;width:100%;height:100%;z-index:5;pointer-events:none;"></canvas>
+  <div id="hud-status">· READY</div>
+  <div id="hud-gesture">—</div>
+
+  <div id="loading-screen">
+    <div id="loading-clouds"></div>
+    <div id="loading-headline">Warming up the glass<span id="loading-dots"><span>.</span><span>.</span><span>.</span></span></div>
+  </div>
+
+  <div id="error-screen">
+    <div id="error-title">CAMERA UNAVAILABLE</div>
+    <div id="error-msg">Please allow camera access in your browser settings and reload.</div>
+    <button id="retry-btn" onclick="location.reload()">RELOAD</button>
+  </div>
+
+  <!-- Instructions card — bottom left -->
+  <div id="instructions">
+    <h3>Instructions</h3>
+    <div class="inst-row">
+      <svg width="16" height="16" viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M5.16667 4.83331C5.16667 4.28103 4.71895 3.83331 4.16667 3.83331C3.61438 3.83331 3.16667 4.28103 3.16667 4.83331V9.16665C3.16667 11.928 5.40524 14.1666 8.16667 14.1666C10.9281 14.1666 13.1667 11.928 13.1667 9.16665V5.66665C13.1667 5.48255 13.0174 5.33331 12.8333 5.33331C12.1377 5.33331 11.525 5.68848 11.1667 6.22738M5.16667 4.83331V3.49998C5.16667 2.94769 5.61438 2.49998 6.16667 2.49998C6.71893 2.49998 7.16667 2.94769 7.16667 3.49998M5.16667 4.83331V7.49998M11.1667 6.22738V3.49998C11.1667 2.94769 10.7189 2.49998 10.1667 2.49998C9.6144 2.49998 9.16667 2.94769 9.16667 3.49998M11.1667 6.22738C10.9561 6.54415 10.8333 6.92438 10.8333 7.33331V8.20491C10.8333 8.28245 10.7861 8.35218 10.7141 8.38098C9.77953 8.75485 9.16667 9.66005 9.16667 10.6666M7.16667 3.49998V2.83331C7.16667 2.28103 7.6144 1.83331 8.16667 1.83331C8.71893 1.83331 9.16667 2.28103 9.16667 2.83331V3.49998M7.16667 3.49998V6.83331M9.16667 3.49998V6.83331" stroke="white" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      Open palm to wipe
+    </div>
+    <div class="inst-row">
+      <svg width="16" height="16" viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M8.6852 7.99998H8.1852C8.1852 8.27611 8.40907 8.49998 8.6852 8.49998V7.99998ZM6.61111 9.02778L6.38911 9.47578C6.54409 9.55258 6.72773 9.54378 6.87473 9.45258C7.02173 9.36145 7.11113 9.20071 7.11113 9.02778H6.61111ZM4.53704 10.0555L4.07338 9.86838C4.01127 10.0222 4.02955 10.1969 4.12217 10.3346L4.53704 10.0555ZM11.2459 5.34269C11.2921 5.61496 11.5501 5.79831 11.8224 5.75223C12.0947 5.70613 12.278 5.44805 12.2319 5.17579L11.2459 5.34269ZM3.06437 6.71305C3.11046 6.98531 3.36854 7.16871 3.64081 7.12258C3.91307 7.07651 4.09643 6.81845 4.05034 6.54616L3.06437 6.71305ZM9.1852 7.99998V5.94443H8.1852V7.99998H9.1852ZM6.11111 5.94443V9.02778H7.11113V5.94443H6.11111ZM6.83313 8.57978L6.79447 8.56058L6.35047 9.45665L6.38911 9.47578L6.83313 8.57978ZM4.20663 9.53825L4.07338 9.86838L5.0007 10.2426L5.13395 9.91251L4.20663 9.53825ZM4.12217 10.3346L6.06663 13.2252L6.8964 12.6671L4.95191 9.77645L4.12217 10.3346ZM8.78247 14.6666H9.37653V13.6666H8.78247V14.6666ZM13.3333 10.7407V10.0555H12.3333V10.7407H13.3333ZM10.7593 7.49998H8.6852V8.49998H10.7593V7.49998ZM13.3333 10.0555C13.3333 8.63991 12.1767 7.49998 10.7593 7.49998V8.49998C11.6329 8.49998 12.3333 9.20065 12.3333 10.0555H13.3333ZM6.79447 8.56058C5.81285 8.07418 4.61723 8.52091 4.20663 9.53825L5.13395 9.91251C5.32423 9.44105 5.88503 9.22598 6.35047 9.45665L6.79447 8.56058ZM9.37653 14.6666C11.5576 14.6666 13.3333 12.9132 13.3333 10.7407H12.3333C12.3333 12.3524 11.0138 13.6666 9.37653 13.6666V14.6666ZM7.64813 4.41665C6.80353 4.41665 6.11111 5.09644 6.11111 5.94443H7.11113C7.11113 5.65716 7.34733 5.41665 7.64813 5.41665V4.41665ZM6.06663 13.2252C6.67313 14.1268 7.69267 14.6666 8.78247 14.6666V13.6666C8.02307 13.6666 7.31567 13.2904 6.8964 12.6671L6.06663 13.2252ZM9.1852 5.94443C9.1852 5.09644 8.4928 4.41665 7.64813 4.41665V5.41665C7.949 5.41665 8.1852 5.65716 8.1852 5.94443H9.1852ZM4 5.94443C4 3.95428 5.62909 2.33331 7.64813 2.33331V1.33331C5.08529 1.33331 3 3.39356 3 5.94443H4ZM7.64813 2.33331C9.4588 2.33331 10.9574 3.63805 11.2459 5.34269L12.2319 5.17579C11.8622 2.99171 9.94833 1.33331 7.64813 1.33331V2.33331ZM4.05034 6.54616C4.01727 6.35078 4 6.14979 4 5.94443H3C3 6.20596 3.022 6.46278 3.06437 6.71305L4.05034 6.54616Z" fill="white"/></svg>
+      Drag index finger to draw
+    </div>
+    <div class="inst-row">
+      <svg width="16" height="16" viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M1.83333 8H12.8333C13.5697 8 14.1667 7.40307 14.1667 6.66667C14.1667 5.93029 13.5697 5.33334 12.8333 5.33334C12.4227 5.33334 12.0555 5.51896 11.8109 5.81087M1.83333 5.16667L7.5 5.16667C8.2364 5.16667 8.83333 4.56971 8.83333 3.83333C8.83333 3.09695 8.2364 2.5 7.5 2.5C7.0894 2.5 6.7246 2.68562 6.48 2.97753M1.83333 10.8333H10.1667C10.9031 10.8333 11.5 11.4303 11.5 12.1667C11.5 12.9031 10.9031 13.5 10.1667 13.5C9.71333 13.5 9.31286 13.2738 9.07193 12.9281" stroke="white" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      Blow to fog the glass
+    </div>
+  </div>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1646424915/hands.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils@0.3.1640029074/camera_utils.min.js"></script>
+<script>
+/* ─── Elements ─── */
+const video      = document.getElementById('video');
+const cvVideo    = document.getElementById('canvas-video');
+const cvMask     = document.getElementById('canvas-mask');
+const cvSkel     = document.getElementById('canvas-skeleton');
+const fogLayer   = document.getElementById('fog-layer');
+const instructions = document.getElementById('instructions');
+const statusEl   = document.getElementById('hud-status');
+const gestureEl  = document.getElementById('hud-gesture');
+const fogFullRect = document.getElementById('fog-full-rect');
+
+const ctxVideo = cvVideo.getContext('2d');
+const ctxMask  = cvMask.getContext('2d');
+const ctxSkel  = cvSkel.getContext('2d');
+
+/* ─── State ─── */
+let cameraReady = false, frameCount = 0;
+let lastDX = null, lastDY = null;
+const SN = 10;
+let ixBuf=[], iyBuf=[], pxBuf=[], pyBuf=[];
+
+/* Reveal paths — array of path data strings to subtract from clip */
+let needsClipUpdate = false;
+
+/* Blow-to-refog state */
+let refogging   = false;
+let refogRAF    = null;
+
+/* Audio analysis for blow detection */
+let audioCtx    = null;
+let analyser    = null;
+let micBuf      = null;
+/* Blow = sustained burst of broadband noise above threshold */
+let blowFrames  = 0;
+const BLOW_THRESHOLD  = 45;  /* RMS level (0-255) — raised to avoid ambient noise */
+const BLOW_FRAMES_MIN = 12;  /* ~360ms sustained burst required */
+
+/* ─── Sizing ─── */
+const W = () => window.innerWidth;
+const H = () => window.innerHeight;
+
+function resizeAll() {
+  const w=W(), h=H();
+  cvVideo.width=w; cvVideo.height=h;
+  cvMask.width=w;  cvMask.height=h;
+  cvSkel.width=w;  cvSkel.height=h;
+  fogFullRect.setAttribute('width', w);
+  fogFullRect.setAttribute('height', h);
+  initMask();
+}
+
+/* ─── MASK CANVAS ───
+   The mask canvas stores revealed areas in TRANSPARENT pixels.
+   We convert this to an SVG clipPath to clip the fog-layer div.
+
+   Strategy: mask canvas starts fully white (fog everywhere).
+   Drawing/wiping punches transparent holes.
+   We then use the mask as a CSS mask-image on the fog-layer. */
+
+function initMask() {
+  const w=W(), h=H();
+  ctxMask.clearRect(0,0,w,h);
+  ctxMask.fillStyle = '#fff';
+  ctxMask.fillRect(0,0,w,h);
+  applyMaskToFog();
+}
+
+function applyMaskToFog() {
+  /* Use the mask canvas as a CSS mask on the fog div.
+     White pixels in mask → fog visible. Black/transparent → fog hidden (reveals camera). */
+  const dataURL = cvMask.toDataURL();
+  fogLayer.style.webkitMaskImage = `url(${dataURL})`;
+  fogLayer.style.maskImage       = `url(${dataURL})`;
+  fogLayer.style.webkitMaskSize  = '100% 100%';
+  fogLayer.style.maskSize        = '100% 100%';
+}
+
+/* Wipe a circle clear (palm) — punches black into mask so fog disappears there */
+function maskWipe(cx, cy, r) {
+  const g = ctxMask.createRadialGradient(cx,cy,0, cx,cy,r);
+  g.addColorStop(0,   'rgba(0,0,0,1)');
+  g.addColorStop(0.5, 'rgba(0,0,0,0.9)');
+  g.addColorStop(0.85,'rgba(0,0,0,0.4)');
+  g.addColorStop(1,   'rgba(0,0,0,0)');
+  ctxMask.globalCompositeOperation = 'destination-out';
+  ctxMask.fillStyle = g;
+  ctxMask.beginPath(); ctxMask.arc(cx,cy,r,0,Math.PI*2); ctxMask.fill();
+  ctxMask.globalCompositeOperation = 'source-over';
+  needsClipUpdate = true;
+}
+
+/* Draw a thick stroke (index finger) — punches a clear path through the fog */
+function maskStroke(x1, y1, x2, y2) {
+  ctxMask.globalCompositeOperation = 'destination-out';
+  ctxMask.strokeStyle = 'rgba(0,0,0,1)';
+  ctxMask.lineWidth   = 32;
+  ctxMask.lineCap     = 'round';
+  ctxMask.lineJoin    = 'round';
+  ctxMask.beginPath();
+  ctxMask.moveTo(x1, y1);
+  ctxMask.lineTo(x2, y2);
+  ctxMask.stroke();
+  ctxMask.globalCompositeOperation = 'source-over';
+  needsClipUpdate = true;
+}
+
+/* ─── RENDER CAMERA ─── */
+function renderCamera(img) {
+  const w=W(), h=H();
+  ctxVideo.save();
+  ctxVideo.scale(-1,1);
+  ctxVideo.drawImage(img, -w,0,w,h);
+  ctxVideo.restore();
+}
+
+/* ─── RESET ─── */
+function resetAll() {
+  lastDX=null; lastDY=null;
+  ixBuf=[]; iyBuf=[]; pxBuf=[]; pyBuf=[];
+  initMask();
+}
+
+/* ─── GESTURE DETECTION ─── */
+function dist(a,b,w,h) { return Math.hypot((a.x-b.x)*w,(a.y-b.y)*h); }
+
+function isExtended(lms, tip, pip, w, h) {
+  return dist(lms[tip],lms[0],w,h) > dist(lms[pip],lms[0],w,h)*1.05;
+}
+
+function detectGesture(lms,w,h) {
+  const idx   = isExtended(lms, 8, 6,w,h);
+  const mid   = isExtended(lms,12,10,w,h);
+  const ring  = isExtended(lms,16,14,w,h);
+  const pinky = isExtended(lms,20,18,w,h);
+
+  const n = [idx,mid,ring,pinky].filter(Boolean).length;
+
+  /* Palm: ALL four fingers clearly extended */
+  if (n === 4) return 'palm';
+
+  /* Index only: strictly one finger, others must be curled */
+  if (idx && !mid && !ring && !pinky) return 'index';
+
+  return 'none';
+}
+
+/* Gesture confirmation — require N consecutive frames before acting */
+const CONFIRM_FRAMES = 4;
+let gestureBuffer = [];
+
+function confirmedGesture(g) {
+  gestureBuffer.push(g);
+  if (gestureBuffer.length > CONFIRM_FRAMES) gestureBuffer.shift();
+  /* Only confirm if all recent frames agree */
+  return gestureBuffer.every(x => x === g) ? g : 'none';
+}
+
+function palmCenterPx(lms,w,h) {
+  return { x:(1-(lms[0].x+lms[9].x)*.5)*w, y:(lms[0].y+lms[9].y)*.5*h };
+}
+function palmRadiusPx(lms,w,h) {
+  return dist(lms[0],lms[9],w,h)*0.55;
+}
+
+function smooth2(xb,yb,x,y) {
+  xb.push(x); yb.push(y);
+  if(xb.length>SN){xb.shift();yb.shift();}
+  return {x:xb.reduce((a,b)=>a+b,0)/xb.length, y:yb.reduce((a,b)=>a+b,0)/yb.length};
+}
+
+/* ─── HAND SKELETON ─── */
+const CONNECTIONS = [
+  // Thumb
+  [0,1],[1,2],[2,3],[3,4],
+  // Index
+  [0,5],[5,6],[6,7],[7,8],
+  // Middle
+  [0,9],[9,10],[10,11],[11,12],
+  // Ring
+  [0,13],[13,14],[14,15],[15,16],
+  // Pinky
+  [0,17],[17,18],[18,19],[19,20],
+  // Palm cross
+  [5,9],[9,13],[13,17]
+];
+
+/* Which indices are fingertips */
+const TIPS = new Set([4,8,12,16,20]);
+/* Which are knuckles (MCP) */
+const MCPS = new Set([1,5,9,13,17]);
+
+function lmPx(lm, w, h) {
+  return { x: (1 - lm.x) * w, y: lm.y * h };
+}
+
+function drawSkeleton(lms, w, h, fistProgress) {
+  ctxSkel.clearRect(0, 0, w, h);
+
+  /* ── Lines ── */
+  ctxSkel.save();
+  ctxSkel.lineCap  = 'round';
+  ctxSkel.lineJoin = 'round';
+
+  for (const [a, b] of CONNECTIONS) {
+    const p1 = lmPx(lms[a], w, h);
+    const p2 = lmPx(lms[b], w, h);
+
+    ctxSkel.strokeStyle = 'rgba(255,255,255,0.55)';
+    ctxSkel.lineWidth   = 1;
+    ctxSkel.beginPath();
+    ctxSkel.moveTo(p1.x, p1.y);
+    ctxSkel.lineTo(p2.x, p2.y);
+    ctxSkel.stroke();
+  }
+  ctxSkel.restore();
+
+  /* ── Nodes ── */
+  for (let i = 0; i < lms.length; i++) {
+    const p = lmPx(lms[i], w, h);
+    const isTip  = TIPS.has(i);
+    const isMCP  = MCPS.has(i);
+    const outerR = isTip ? 7 : isMCP ? 5 : 3.5;
+    const innerR = isTip ? 3 : isMCP ? 2 : 1.5;
+
+    /* Dot */
+    ctxSkel.fillStyle = 'rgba(255,255,255,0.9)';
+    ctxSkel.beginPath();
+    ctxSkel.arc(p.x, p.y, innerR, 0, Math.PI*2);
+    ctxSkel.fill();
+  }
+
+  /* ── Fist charge ring around wrist ── */
+  if (fistProgress > 0) {
+    const wrist = lmPx(lms[0], w, h);
+    const mid9  = lmPx(lms[9], w, h);
+    const ringR = Math.hypot(wrist.x-mid9.x, wrist.y-mid9.y) * 1.4;
+
+    /* Background track */
+    ctxSkel.strokeStyle = 'rgba(255,255,255,0.1)';
+    ctxSkel.lineWidth   = 3;
+    ctxSkel.beginPath();
+    ctxSkel.arc(wrist.x, wrist.y, ringR, 0, Math.PI*2);
+    ctxSkel.stroke();
+
+    /* Charged arc */
+    const startAngle = -Math.PI/2;
+    const endAngle   = startAngle + Math.PI*2*fistProgress;
+    ctxSkel.strokeStyle = `rgba(255,255,255,${0.4 + fistProgress*0.55})`;
+    ctxSkel.lineWidth   = 3;
+    ctxSkel.lineCap     = 'round';
+    ctxSkel.beginPath();
+    ctxSkel.arc(wrist.x, wrist.y, ringR, startAngle, endAngle);
+    ctxSkel.stroke();
+  }
+}
+
+/* Animate fog filling back in smoothly */
+function animateRefog() {
+  const w=W(), h=H();
+  const STEPS = 40; // spread refog over ~40 frames
+
+  let step = 0;
+  refogging = true;
+
+  function tick() {
+    step++;
+    const t = step / STEPS; // 0→1
+
+    /* Paint fog back in as expanding white from center */
+    ctxMask.globalCompositeOperation = 'source-over';
+    ctxMask.fillStyle = `rgba(255,255,255,${2/STEPS})`; // incremental fill
+    ctxMask.fillRect(0, 0, w, h);
+
+    needsClipUpdate = true;
+    applyMaskToFog();
+
+    if (step < STEPS) {
+      refogRAF = requestAnimationFrame(tick);
+    } else {
+      /* Final: full reset */
+      initMask();
+      refogging = false;
+      refogRAF  = null;
+    }
+  }
+  refogRAF = requestAnimationFrame(tick);
+}
+
+function clearSkeleton() {
+  ctxSkel.clearRect(0, 0, W(), H());
+}
+
+/* ─── HAND RESULTS ─── */
+function onHandResults(results) {
+  if(!cameraReady) return;
+  const w=W(), h=H();
+  frameCount++;
+
+  renderCamera(results.image);
+
+  /* Push mask update every frame if something changed */
+  if(needsClipUpdate) {
+    applyMaskToFog();
+    needsClipUpdate = false;
+  }
+
+  if(!results.multiHandLandmarks||!results.multiHandLandmarks.length) {
+    clearSkeleton();
+    lastDX=null; lastDY=null; ixBuf=[]; iyBuf=[]; pxBuf=[]; pyBuf=[];
+    statusEl.textContent='· NO HAND'; gestureEl.textContent='—';
+    return;
+  }
+
+  const lms=results.multiHandLandmarks[0];
+  const rawGesture=detectGesture(lms,w,h);
+  const gesture=confirmedGesture(rawGesture);
+
+  /* Always draw skeleton */
+  drawSkeleton(lms, w, h, 0);
+
+  if (refogging) {
+    lastDX=null; lastDY=null;
+    gestureEl.textContent='💨  REFOGGING…';
+    statusEl.textContent = '◆ TRACKING';
+    return;
+  }
+
+  if(gesture==='index') {
+    pxBuf=[]; pyBuf=[];
+    const raw=lms[8];
+    const rx=(1-raw.x)*w, ry=raw.y*h;
+    const {x,y}=smooth2(ixBuf,iyBuf,rx,ry);
+
+    if(lastDX !== null) {
+      /* Quadratic curve through midpoint for smoother overlapping paths */
+      const mx = (lastDX + x) * 0.5;
+      const my = (lastDY + y) * 0.5;
+      ctxMask.globalCompositeOperation = 'destination-out';
+      ctxMask.strokeStyle = 'rgba(0,0,0,1)';
+      ctxMask.lineWidth   = 32;
+      ctxMask.lineCap     = 'round';
+      ctxMask.lineJoin    = 'round';
+      ctxMask.beginPath();
+      ctxMask.moveTo(lastDX, lastDY);
+      ctxMask.quadraticCurveTo(lastDX, lastDY, mx, my);
+      ctxMask.stroke();
+      ctxMask.globalCompositeOperation = 'source-over';
+      needsClipUpdate = true;
+    } else {
+      maskStroke(x, y, x, y);
+    }
+    lastDX=x; lastDY=y;
+    gestureEl.textContent='☝  DRAWING';
+
+  } else if(gesture==='palm') {
+    lastDX=null; lastDY=null; ixBuf=[]; iyBuf=[];
+    const rawP=palmCenterPx(lms,w,h);
+    const {x,y}=smooth2(pxBuf,pyBuf,rawP.x,rawP.y);
+    const r=palmRadiusPx(lms,w,h);
+
+    maskWipe(x,y,r);
+    gestureEl.textContent='🖐  WIPING';
+
+  } else {
+    lastDX=null; lastDY=null;
+    gestureEl.textContent='—';
+  }
+
+  statusEl.textContent = frameCount%40<20 ? '· TRACKING' : '◆ TRACKING';
+}
+
+/* ─── LOADING CLOUDS ─── */
+function spawnClouds() {
+  const container = document.getElementById('loading-clouds');
+  if (!container) return;
+  container.innerHTML = '';
+
+  const glyphs = [
+    '    .--.\n .-(    )-.\n(          )\n `--------\'',
+    '  .--.\n.-(    )-.\n(        )\n`------\'',
+    '     .--.\n  .-(    )-.\n (          )\n  `--------\'',
+    '   .--.\n .-(    )-.\n(         )\n `-------\'',
+  ];
+
+  const count = 22;
+  for (let i = 0; i < count; i++) {
+    const el = document.createElement('div');
+    el.className = 'cloud';
+    el.textContent = glyphs[i % glyphs.length];
+
+    const top  = 5 + Math.random() * 88;
+    const left = 2 + Math.random() * 92;
+    const opacity = 0.06 + Math.random() * 0.55;
+    const size = 9 + Math.random() * 5;
+    const delay = Math.random() * 6;
+    const duration = 5 + Math.random() * 5;
+
+    el.style.cssText = `
+      top:${top}%; left:${left}%;
+      opacity:${opacity};
+      font-size:${size}px;
+      animation-delay:${delay}s;
+      animation-duration:${duration}s;
+    `;
+    container.appendChild(el);
+  }
+}
+
+/* ─── INIT ─── */
+async function startApp() {
+  document.getElementById('loading-screen').style.display='flex';
+  spawnClouds();
+  resizeAll();
+
+  const hands=new Hands({
+    locateFile: f=>`https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1646424915/${f}`
+  });
+  hands.setOptions({ maxNumHands:1, modelComplexity:1, minDetectionConfidence:0.75, minTrackingConfidence:0.72 });
+  hands.onResults(onHandResults);
+
+  try {
+    /* Request camera + mic together */
+    const stream=await navigator.mediaDevices.getUserMedia({
+      video:{facingMode:'user',width:{ideal:1280},height:{ideal:720}},
+      audio:true
+    });
+
+    /* ── Camera ── */
+    const videoStream = new MediaStream(stream.getVideoTracks());
+    video.srcObject = videoStream;
+
+    /* ── Mic blow detection ── */
+    audioCtx  = new (window.AudioContext || window.webkitAudioContext)();
+    analyser  = audioCtx.createAnalyser();
+    analyser.fftSize    = 256;
+    analyser.smoothingTimeConstant = 0.3;
+    micBuf = new Uint8Array(analyser.frequencyBinCount);
+
+    const micSource = audioCtx.createMediaStreamSource(
+      new MediaStream(stream.getAudioTracks())
+    );
+    micSource.connect(analyser);
+
+    /* Poll mic every ~30ms */
+    setInterval(() => {
+      if (refogging) return;
+      analyser.getByteFrequencyData(micBuf);
+
+      /* RMS across all frequency bins */
+      let sum = 0;
+      for (let i=0; i<micBuf.length; i++) sum += micBuf[i]*micBuf[i];
+      const rms = Math.sqrt(sum / micBuf.length);
+
+      if (rms > BLOW_THRESHOLD) {
+        blowFrames++;
+        if (blowFrames >= BLOW_FRAMES_MIN) {
+          blowFrames = 0;
+          animateRefog();
+        }
+      } else {
+        blowFrames = 0; /* reset fully on any quiet frame */
+      }
+    }, 30);
+
+    const mpCam=new Camera(video,{
+      onFrame: async()=>{cameraReady=true; await hands.send({image:video});},
+      width:1280, height:720
+    });
+    await mpCam.start();
+
+    document.getElementById('loading-screen').style.display='none';
+    fogLayer.style.display='block';
+    instructions.style.display='flex';
+    statusEl.style.display='block';
+    gestureEl.style.display='block';
+
+  } catch(err) {
+    document.getElementById('loading-screen').style.display='none';
+    document.getElementById('error-screen').style.display='flex';
+    const msg=document.getElementById('error-msg');
+    if(err.name==='NotAllowedError') msg.textContent='Camera and microphone access required. Allow both in browser settings and reload.';
+    else if(err.name==='NotFoundError') msg.textContent='No camera or microphone found on this device.';
+    else msg.textContent=err.message||'Something went wrong. Reload and try again.';
+  }
+}
+
+window.addEventListener('resize', resizeAll);
+resizeAll();
+window.addEventListener('load', startApp);
+</script>
+</body>
+</html>
